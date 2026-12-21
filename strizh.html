@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Стриж — симулятор полёта</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0d14;overflow:hidden;touch-action:none;user-select:none}
+  canvas{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:#000;box-shadow:0 0 40px #000}
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="540"></canvas>
+<script>
+(() => {
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = 960, H = 540, GROUND = H - 70, BX = 230;
+
+// ---------- Масштаб под окно ----------
+function resize(){
+  const k = Math.min(innerWidth / W, innerHeight / H);
+  cv.style.width = W * k + 'px'; cv.style.height = H * k + 'px';
+}
+addEventListener('resize', resize); resize();
+
+// ---------- Утилиты ----------
+const rand = (a,b) => a + Math.random()*(b-a);
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+const lerp = (a,b,t) => a + (b-a)*t;
+const mix = (c1,c2,t) => c1.map((v,i)=>Math.round(lerp(v,c2[i],t)));
+const rgb = c => `rgb(${c[0]},${c[1]},${c[2]})`;
+
+// ---------- Звук (простые синтезированные эффекты) ----------
+let audio;
+function beep(f, d, type='sine', vol=0.05, slide=0){
+  try{
+    audio = audio || new (window.AudioContext||window.webkitAudioContext)();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type; o.frequency.value = f;
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30,f+slide), audio.currentTime+d);
+    g.gain.value = vol; g.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime+d);
+    o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime+d);
+  }catch(e){}
+}
+
+// ---------- Состояние ----------
+let state = 'menu', t = 0, dist = 0, speed = 220;
+let bird, obstacles, insects, thermals, particles, streaks, clouds, stars;
+let bugs = 0, best = +localStorage.getItem('strizh_best') || 0;
+let toNext = 0, toThermal = 0, deadTimer = 0, shake = 0, diving = false, windY = 0, windX = 0;
+
+function reset(){
+  bird = {y: 230, vy: 0, phase: 0, flap: 0, energy: 100, angle: 0};
+  obstacles = []; insects = []; thermals = []; particles = [];
+  streaks = Array.from({length: 26}, () => ({x: rand(0,W), y: rand(0,GROUND), l: rand(20,60)}));
+  clouds = Array.from({length: 9}, () => ({x: rand(0,W), y: rand(30,260), s: rand(0.6,1.6), v: rand(4,14)}));
+  stars = Array.from({length: 90}, () => ({x: rand(0,W), y: rand(0,GROUND-120), r: rand(0.4,1.6)}));
+  dist = 0; bugs = 0; toNext = 500; toThermal = 900; speed = 220;
+}
+reset();
+
+// ---------- Ввод ----------
+function flap(){
+  if (state === 'menu'){ state = 'play'; }
+  if (state === 'dead'){ if (deadTimer > 0.7){ reset(); state = 'play'; } return; }
+  const strong = bird.energy > 6;
+  bird.vy = Math.min(bird.vy * 0.3, 0) - (strong ? 300 : 160);
+  bird.energy = Math.max(0, bird.energy - 5);
+  bird.flap = 0.38;
+  beep(strong ? 380 : 260, 0.08, 'triangle', 0.03, -120);
+}
+addEventListener('keydown', e => {
+  if (e.repeat) return;
+  if (['Space','ArrowUp','KeyW'].includes(e.code)){ e.preventDefault(); flap(); }
+  if (['ArrowDown','KeyS'].includes(e.code)) diving = true;
+});
+addEventListener('keyup', e => { if (['ArrowDown','KeyS'].includes(e.code)) diving = false; });
+cv.addEventListener('pointerdown', e => {
+  const r = cv.getBoundingClientRect();
+  const yy = (e.clientY - r.top) / r.height;
+  if (yy > 0.8 && state === 'play') diving = true; else flap();
+});
+addEventListener('pointerup', () => diving = false);
+
+// ---------- Генерация мира ----------
+function spawnObstacle(){
+  const x = W + 160, r = Math.random();
+  if (r < 0.4) obstacles.push({type:'tree', x, h: rand(130,250), cr: rand(55,80), w: 26});
+  else if (r < 0.72) obstacles.push({type:'cliff', x, base: rand(190,270), h: rand(190,300), peak: rand(-30,30)});
+  else obstacles.push({type:'storm', x, cy: rand(15,100), rx: rand(100,140), ry: rand(55,85), fl: 0, seed: Math.random()*9});
+  // насекомые между препятствиями
+  const gap = rand(380, 500) - Math.min(dist/80, 110);
+  const cx = x + gap/2, cy = rand(110, GROUND - 90);
+  const n = 3 + Math.floor(Math.random()*4);
+  for (let i = 0; i < n; i++)
+    insects.push({x: cx + i*26, y: cy + Math.sin(i*0.9)*30, ph: rand(0,6)});
+  if (dist > 3500 && Math.random() < 0.45)
+    obstacles.push({type:'hawk', x: x + gap/2 + 120, y: rand(110, GROUND-140), ph: rand(0,6)});
+  toNext = gap;
+}
+function spawnThermal(){
+  thermals.push({x: W + 100, w: rand(90,140)});
+  toThermal = rand(1100, 1900);
+}
+
+// ---------- Геометрия столкновений ----------
+function circRect(px,py,r,rx,ry,rw,rh){
+  const cx = clamp(px, rx, rx+rw), cy = clamp(py, ry, ry+rh);
+  return (px-cx)**2 + (py-cy)**2 < r*r;
+}
+function circEll(px,py,r,cx,cy,a,b){
+  return ((px-cx)/(a+r))**2 + ((py-cy)/(b+r))**2 < 1;
+}
+function distSeg(px,py,ax,ay,bx,by){
+  const dx = bx-ax, dy = by-ay, l = dx*dx+dy*dy;
+  let k = l ? ((px-ax)*dx+(py-ay)*dy)/l : 0; k = clamp(k,0,1);
+  return Math.hypot(px-(ax+k*dx), py-(ay+k*dy));
+}
+function circTri(px,py,r,A,B,C){
+  const s = (p,q,u) => (p[0]-u[0])*(q[1]-u[1]) - (q[0]-u[0])*(p[1]-u[1]);
+  const P = [px,py], d1 = s(P,A,B), d2 = s(P,B,C), d3 = s(P,C,A);
+  const neg = d1<0||d2<0||d3<0, pos = d1>0||d2>0||d3>0;
+  if (!(neg && pos)) return true;
+  return distSeg(px,py,...A,...B)<r || distSeg(px,py,...B,...C)<r || distSeg(px,py,...C,...A)<r;
+}
+function hit(o, px, py, r){
+  if (o.type === 'tree')
+    return circRect(px,py,r,o.x-o.w/2,GROUND-o.h,o.w,o.h) || circEll(px,py,r,o.x,GROUND-o.h-o.cr*0.3,o.cr,o.cr*0.85);
+  if (o.type === 'cliff')
+    return circTri(px,py,r,[o.x-o.base/2,GROUND],[o.x+o.peak,GROUND-o.h],[o.x+o.base/2,GROUND]);
+  if (o.type === 'storm') return circEll(px,py,r,o.x,o.cy,o.rx*0.88,o.ry*0.82);
+  if (o.type === 'hawk') return Math.hypot(px-o.x, py-o.cy) < r + 17;
+  return false;
+}
+
+// ---------- Смерть ----------
+function die(){
+  state = 'dead'; deadTimer = 0; shake = 0.45;
+  for (let i = 0; i < 18; i++)
+    particles.push({x: BX, y: bird.y, vx: rand(-160,120), vy: rand(-200,60), a: rand(0,6), va: rand(-6,6), life: rand(1,2.2)});
+  const sc = score();
+  if (sc > best){ best = sc; localStorage.setItem('strizh_best', best); }
+  beep(180, 0.4, 'sawtooth', 0.06, -140);
+}
+const score = () => Math.floor(dist/50) + bugs*10;
+
+// ---------- Обновление ----------
+function update(dt){
+  t += dt;
+  deadTimer += dt;
+  shake = Math.max(0, shake - dt);
+
+  // ветер: плавные порывы
+  windY = Math.sin(t*0.7)*0.6 + Math.sin(t*1.9+1)*0.4;
+  windX = Math.sin(t*0.45+2)*30;
+
+  // облака и частицы работают всегда
+  clouds.forEach(c => { c.x -= (c.v + (state==='play'?speed*0.05:0))*dt; if (c.x < -200){ c.x = W+200; c.y = rand(30,260);} });
+  particles.forEach(p => { p.x += p.vx*dt; p.y += p.vy*dt; p.vy += 300*dt; p.vx *= 0.99; p.a += p.va*dt; p.life -= dt; });
+  particles = particles.filter(p => p.life > 0);
+
+  if (state === 'menu'){
+    bird.y = 230 + Math.sin(t*2)*14; bird.phase += dt*2.5; bird.angle = Math.sin(t*2)*0.08;
+    return;
+  }
+  if (state === 'dead'){
+    bird.vy += 900*dt; bird.y = Math.min(bird.y + bird.vy*dt, GROUND-4);
+    bird.angle = lerp(bird.angle, 1.4, dt*3);
+    return;
+  }
+
+  // ---- игра ----
+  speed = 220 + Math.min(dist/60, 160) + windX*0.6 + (diving ? 90 : 0);
+  dist += speed*dt;
+
+  // физика
+  let g = 760;
+  if (diving) g = 1500; else if (bird.vy > 0) g *= 0.6;       // планирование
+  let ay = g + windY*130;
+  const th = thermals.find(h => Math.abs(h.x - BX) < h.w/2);
+  if (th && bird.y < GROUND - 20){ ay -= 950; bird.energy = Math.min(100, bird.energy + 12*dt); }
+  bird.vy += ay*dt;
+  bird.vy *= 1 - 0.35*dt;
+  bird.vy = clamp(bird.vy, -420, 680);
+  bird.y += bird.vy*dt;
+  if (bird.y < 14){ bird.y = 14; bird.vy = Math.max(bird.vy, 0); }
+
+  // энергия
+  if (bird.vy > 0 && !diving) bird.energy = Math.min(100, bird.energy + 3*dt);
+  bird.energy = Math.max(0, bird.energy - 1.0*dt);
+  bird.flap = Math.max(0, bird.flap - dt);
+  bird.phase += dt * (bird.flap > 0 ? 30 : (diving ? 0.5 : 2.2));
+  const targetAng = Math.atan2(bird.vy, speed) * 0.9;
+  bird.angle = lerp(bird.angle, targetAng, Math.min(1, dt*8));
+
+  // спавн
+  toNext -= speed*dt; if (toNext <= 0) spawnObstacle();
+  toThermal -= speed*dt; if (toThermal <= 0) spawnThermal();
+
+  // движение объектов
+  obstacles.forEach(o => {
+    o.x -= speed*dt * (o.type==='hawk' ? 1.5 : 1);
+    if (o.type === 'hawk'){ o.ph += dt; o.cy = o.y + Math.sin(o.ph*2)*40; }
+    if (o.type === 'storm'){ o.fl -= dt; if (o.fl < -rand(1,3)) o.fl = 0.18; }
+  });
+  insects.forEach(i => { i.x -= speed*dt; i.ph += dt*8; });
+  thermals.forEach(h => h.x -= speed*dt);
+  streaks.forEach(s => { s.x -= (speed*1.8)*dt; s.y += windY*40*dt; if (s.x < -80){ s.x = W + rand(0,100); s.y = rand(0,GROUND-20); } });
+  obstacles = obstacles.filter(o => o.x > -400);
+  insects = insects.filter(i => i.x > -40);
+  thermals = thermals.filter(h => h.x > -200);
+
+  // сбор насекомых
+  insects = insects.filter(i => {
+    if (Math.hypot(i.x-(BX+16), i.y-bird.y) < 20){
+      bugs++; bird.energy = Math.min(100, bird.energy + 14); beep(820, 0.09, 'sine', 0.04, 300); return false;
+    }
+    return true;
+  });
+
+  // столкновения (три круга по телу: голова, корпус, хвост)
+  const ca = Math.cos(bird.angle), sa = Math.sin(bird.angle);
+  const pts = [[15,0,5],[0,0,7],[-14,0,4]].map(([dx,dy,r]) => [BX + dx*ca - dy*sa, bird.y + dx*sa + dy*ca, r]);
+  for (const o of obstacles) for (const [px,py,r] of pts) if (hit(o,px,py,r)){ die(); return; }
+  if (bird.y + 6 > GROUND){ die(); return; }
+}
+
+// ---------- Отрисовка ----------
+const SKY = [
+  [0.00,[85,155,235],[200,230,250]],
+  [0.35,[85,155,235],[200,230,250]],
+  [0.50,[75,60,130],[250,150,90]],
+  [0.68,[10,14,40],[35,45,90]],
+  [0.84,[12,16,46],[40,50,95]],
+  [0.93,[120,100,170],[250,170,150]],
+  [1.00,[85,155,235],[200,230,250]],
+];
+function skyColors(){
+  const k = (dist/7000) % 1;
+  for (let i = 0; i < SKY.length-1; i++){
+    const a = SKY[i], b = SKY[i+1];
+    if (k >= a[0] && k <= b[0]){
+      const f = (k-a[0])/(b[0]-a[0]);
+      return {top: mix(a[1],b[1],f), bot: mix(a[2],b[2],f), night: clamp(1 - Math.abs(k-0.76)/0.17, 0, 1)};
+    }
+  }
+  return {top: SKY[0][1], bot: SKY[0][2], night: 0};
+}
+
+function hills(offset, amp, base, color, scale, seed){
+  ctx.beginPath(); ctx.moveTo(0,H);
+  for (let x = 0; x <= W; x += 8){
+    const u = (x + offset)*scale;
+    const y = base - amp*(0.5 + 0.28*Math.sin(u+seed) + 0.17*Math.sin(u*2.3+seed*2) + 0.05*Math.sin(u*5.1));
+    ctx.lineTo(x,y);
+  }
+  ctx.lineTo(W,H); ctx.closePath(); ctx.fillStyle = color; ctx.fill();
+}
+
+function drawCloud(c, night){
+  ctx.save(); ctx.translate(c.x,c.y); ctx.scale(c.s,c.s);
+  ctx.fillStyle = `rgba(255,255,255,${0.85 - night*0.6})`;
+  [[0,0,34],[34,-10,40],[74,0,32],[38,10,36],[-20,10,24]].forEach(([x,y,r]) => { ctx.beginPath(); ctx.arc(x,y,r,0,7); ctx.fill(); });
+  ctx.restore();
+}
+
+function drawBackground(){
+  const s = skyColors();
+  const g = ctx.createLinearGradient(0,0,0,GROUND);
+  g.addColorStop(0, rgb(s.top)); g.addColorStop(1, rgb(s.bot));
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+  if (s.night > 0.05){
+    ctx.fillStyle = '#fff';
+    stars.forEach(st => { ctx.globalAlpha = s.night * (0.5 + 0.5*Math.sin(t*2+st.x)); ctx.beginPath(); ctx.arc(st.x,st.y,st.r,0,7); ctx.fill(); });
+    ctx.globalAlpha = 1;
+  }
+  // солнце / луна
+  const k = (dist/7000) % 1, ang = k * Math.PI*2;
+  const sx = W/2 + Math.cos(ang - Math.PI/2)*W*0.45, sy = GROUND - 60 - Math.sin(ang - Math.PI/2)*(GROUND-90);
+  if (k < 0.62 || k > 0.9){
+    const rg = ctx.createRadialGradient(sx,sy,10,sx,sy,90);
+    rg.addColorStop(0,'rgba(255,240,180,0.95)'); rg.addColorStop(1,'rgba(255,240,180,0)');
+    ctx.fillStyle = rg; ctx.fillRect(sx-100,sy-100,200,200);
+  } else {
+    ctx.fillStyle = 'rgba(235,240,255,0.9)'; ctx.beginPath(); ctx.arc(W*0.78, 90, 22, 0, 7); ctx.fill();
+  }
+
+  clouds.forEach(c => drawCloud(c, s.night));
+
+  const haze = mix(s.bot, [255,255,255], 0.1);
+  hills(dist*0.08, 210, GROUND-10, rgb(mix(haze,[90,110,150],0.45)), 0.006, 1);
+  hills(dist*0.2,  140, GROUND+5,  rgb(mix(haze,[50,95,90],0.55)), 0.01, 4);
+  hills(dist*0.45, 80,  GROUND+25, rgb(mix(s.bot,[30,80,50],0.7)), 0.018, 9);
+}
+
+function drawGround(){
+  const g = ctx.createLinearGradient(0,GROUND,0,H);
+  g.addColorStop(0,'#3d7a3a'); g.addColorStop(0.15,'#2f5f2c'); g.addColorStop(1,'#1d3a1b');
+  ctx.fillStyle = g; ctx.fillRect(0,GROUND,W,H-GROUND);
+  ctx.strokeStyle = 'rgba(120,190,100,0.5)'; ctx.lineWidth = 2;
+  const off = dist % 24;
+  ctx.beginPath();
+  for (let x = -off; x < W; x += 24){ ctx.moveTo(x,GROUND); ctx.lineTo(x-3,GROUND-7); ctx.moveTo(x+8,GROUND); ctx.lineTo(x+10,GROUND-5); }
+  ctx.stroke();
+}
+
+function drawThermals(){
+  thermals.forEach(h => {
+    const g = ctx.createLinearGradient(0,GROUND,0,GROUND-380);
+    g.addColorStop(0,'rgba(255,230,150,0.22)'); g.addColorStop(1,'rgba(255,230,150,0)');
+    ctx.fillStyle = g; ctx.fillRect(h.x-h.w/2, GROUND-380, h.w, 380);
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1.5;
+    for (let i = 0; i < 6; i++){
+      const x = h.x - h.w/2 + (i+0.5)*h.w/6, ph = (t*90 + i*70) % 380;
+      ctx.beginPath(); ctx.moveTo(x + Math.sin(ph*0.05+i)*6, GROUND-ph); ctx.lineTo(x + Math.sin(ph*0.05+i+0.4)*6, GROUND-ph-26); ctx.stroke();
+    }
+  });
+}
+
+function drawTree(o){
+  const tx = o.x, top = GROUND - o.h;
+  ctx.fillStyle = '#4a3322'; ctx.fillRect(tx-o.w/2, top, o.w, o.h);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fillRect(tx+o.w/6, top, o.w/3, o.h);
+  const cy = top - o.cr*0.3;
+  const blobs = [[0,0,1,'#2b6b2e'],[-0.45,0.15,0.7,'#255f28'],[0.5,0.1,0.72,'#2f7632'],[0.05,-0.35,0.65,'#37873a']];
+  blobs.forEach(([dx,dy,k,c]) => { ctx.fillStyle = c; ctx.beginPath(); ctx.ellipse(tx+dx*o.cr, cy+dy*o.cr, o.cr*k, o.cr*0.85*k, 0, 0, 7); ctx.fill(); });
+}
+function drawCliff(o){
+  const A=[o.x-o.base/2,GROUND], B=[o.x+o.peak,GROUND-o.h], C=[o.x+o.base/2,GROUND];
+  ctx.fillStyle = '#6d6f78'; ctx.beginPath(); ctx.moveTo(...A); ctx.lineTo(...B); ctx.lineTo(...C); ctx.fill();
+  ctx.fillStyle = '#51535c'; ctx.beginPath(); ctx.moveTo(B[0],B[1]); ctx.lineTo(...C); ctx.lineTo(o.x+o.peak*0.3, GROUND); ctx.fill();
+  const sh = o.h*0.28;                                  // снежная шапка
+  const lx = lerp(B[0],A[0],0.28), rx = lerp(B[0],C[0],0.28);
+  ctx.fillStyle = '#eef3f8'; ctx.beginPath(); ctx.moveTo(...B); ctx.lineTo(lx,B[1]+sh);
+  ctx.lineTo(lerp(lx,B[0],0.4),B[1]+sh*0.7); ctx.lineTo(B[0],B[1]+sh*0.95); ctx.lineTo(lerp(rx,B[0],0.4),B[1]+sh*0.7); ctx.lineTo(rx,B[1]+sh); ctx.fill();
+}
+function drawStorm(o){
+  const flash = o.fl > 0;
+  ctx.fillStyle = flash ? '#7f86a8' : '#3a3f52';
+  [[-0.7,0.2,0.55],[-0.3,-0.2,0.7],[0.2,-0.1,0.75],[0.65,0.15,0.55],[0,0.3,0.75]].forEach(([dx,dy,k]) => {
+    ctx.beginPath(); ctx.ellipse(o.x+dx*o.rx, o.cy+dy*o.ry, o.rx*k, o.ry*k*0.95, 0, 0, 7); ctx.fill();
+  });
+  ctx.strokeStyle = 'rgba(170,190,230,0.45)'; ctx.lineWidth = 1.2; ctx.beginPath();
+  for (let i = 0; i < 16; i++){
+    const x = o.x - o.rx*0.8 + (i/16)*o.rx*1.6, y0 = o.cy + o.ry*0.8 + ((t*420 + i*53) % 140);
+    ctx.moveTo(x,y0); ctx.lineTo(x-4,y0+14);
+  }
+  ctx.stroke();
+  if (flash){
+    ctx.strokeStyle = '#fffbd0'; ctx.lineWidth = 3; ctx.beginPath();
+    let x = o.x + Math.sin(o.seed)*30, y = o.cy + o.ry*0.7; ctx.moveTo(x,y);
+    for (let i = 0; i < 6; i++){ x += rand(-18,18); y += 28; ctx.lineTo(x,y); }
+    ctx.stroke();
+  }
+}
+
+function drawBird(x, y, ang, phase, sc, dir, hawk){
+  ctx.save(); ctx.translate(x,y); ctx.rotate(ang); ctx.scale(sc*dir, sc);
+  const body = hawk ? '#5a3d28' : '#2a2724', belly = hawk ? '#d9c7a8' : '#6b655c', wing = hawk ? '#4a301e' : '#1c1a18';
+  const a = Math.sin(phase), L = 32, ty = -a*L;
+  const wingShape = (off, col) => {
+    ctx.fillStyle = col; ctx.beginPath();
+    ctx.moveTo(7,-1+off); ctx.quadraticCurveTo(2, ty*0.6+off, -17, ty*0.95+off);
+    ctx.quadraticCurveTo(-11, ty*0.3+off, -15, 1+off); ctx.closePath(); ctx.fill();
+  };
+  wingShape(-1.5, '#12100f');                                   // дальнее крыло
+  ctx.fillStyle = body; ctx.beginPath(); ctx.moveTo(-14,0); ctx.lineTo(-31,-6); ctx.lineTo(-25,0); ctx.lineTo(-31,6); ctx.closePath(); ctx.fill(); // хвост
+  ctx.beginPath(); ctx.ellipse(0,0,18,6.5,0,0,7); ctx.fill();   // корпус
+  ctx.fillStyle = belly; ctx.beginPath(); ctx.ellipse(1,2.2,13,3.2,0,0,7); ctx.fill();
+  ctx.fillStyle = body; ctx.beginPath(); ctx.arc(15,-1,4.6,0,7); ctx.fill();                   // голова
+  ctx.fillStyle = hawk ? '#e0b030' : '#2a2724';
+  ctx.beginPath(); ctx.moveTo(18.5,-2); ctx.lineTo(24,0); ctx.lineTo(18.5,1); ctx.fill();      // клюв
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(16.5,-2.2,1.1,0,7); ctx.fill();
+  ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(16.8,-2.2,0.55,0,7); ctx.fill();
+  wingShape(0, wing);                                           // ближнее крыло
+  ctx.restore();
+}
+
+function drawInsect(i){
+  const w = Math.sin(i.ph)*4;
+  ctx.fillStyle = 'rgba(255,255,255,0.65)';
+  ctx.beginPath(); ctx.ellipse(i.x-2, i.y-3, 4, Math.abs(w)+1, -0.5, 0, 7); ctx.ellipse(i.x+2, i.y-3, 4, Math.abs(w)+1, 0.5, 0, 7); ctx.fill();
+  ctx.fillStyle = '#2b2118'; ctx.beginPath(); ctx.ellipse(i.x, i.y, 3.2, 2.2, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(255,235,120,0.25)'; ctx.beginPath(); ctx.arc(i.x,i.y,10,0,7); ctx.fill();
+}
+
+function drawHUD(){
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(12,12,250,92);
+  ctx.fillStyle = '#fff'; ctx.font = '600 22px system-ui,sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('Счёт: ' + score(), 24, 40);
+  ctx.font = '13px system-ui,sans-serif'; ctx.fillStyle = '#d7e3f0';
+  ctx.fillText(`Высота ${Math.max(0,Math.round((GROUND-bird.y)*0.5))} м   Скорость ${Math.round(speed*0.12)} км/ч`, 24, 60);
+  ctx.fillText(`Насекомых: ${bugs}   Рекорд: ${best}`, 24, 78);
+  // энергия
+  ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.fillRect(24,86,214,8);
+  const e = bird.energy/100;
+  ctx.fillStyle = e > 0.5 ? '#6fd36f' : e > 0.2 ? '#e8c23a' : '#e2503e';
+  ctx.fillRect(24,86,214*e,8);
+  // ветер
+  ctx.save(); ctx.translate(W-60, 50); ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(-45,-34,90,72);
+  ctx.fillStyle = '#fff'; ctx.font = '12px system-ui'; ctx.textAlign = 'center'; ctx.fillText('ветер', 0, -18);
+  ctx.rotate(-windY*0.9); ctx.strokeStyle = '#9fd4ff'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-24,6); ctx.lineTo(22,6); ctx.moveTo(22,6); ctx.lineTo(14,0); ctx.moveTo(22,6); ctx.lineTo(14,12); ctx.stroke();
+  ctx.restore();
+}
+
+function centerText(lines){
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign = 'center';
+  lines.forEach(([txt,size,col,y]) => { ctx.font = `700 ${size}px system-ui,sans-serif`; ctx.fillStyle = col; ctx.fillText(txt, W/2, y); });
+}
+
+function render(){
+  ctx.save();
+  if (shake > 0) ctx.translate(rand(-1,1)*shake*18, rand(-1,1)*shake*18);
+  drawBackground();
+  drawThermals();
+  // линии ветра
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1.2; ctx.beginPath();
+  streaks.forEach(s => { ctx.moveTo(s.x,s.y); ctx.lineTo(s.x+s.l, s.y - windY*6); });
+  ctx.stroke();
+
+  obstacles.forEach(o => {
+    if (o.type==='tree') drawTree(o); else if (o.type==='cliff') drawCliff(o);
+    else if (o.type==='storm') drawStorm(o);
+  });
+  drawGround();
+  insects.forEach(drawInsect);
+  obstacles.forEach(o => { if (o.type==='hawk') drawBird(o.x, o.cy, Math.cos(o.ph*2)*0.2, o.ph*5, 1.1, -1, true); });
+
+  if (state !== 'dead' || deadTimer < 0.01 || true) drawBird(BX, bird.y, bird.angle, bird.phase, 1.0, 1, false);
+
+  particles.forEach(p => {
+    ctx.save(); ctx.translate(p.x,p.y); ctx.rotate(p.a); ctx.globalAlpha = clamp(p.life,0,1);
+    ctx.fillStyle = '#2a2724'; ctx.beginPath(); ctx.ellipse(0,0,7,2,0,0,7); ctx.fill(); ctx.restore();
+  });
+  ctx.restore();
+
+  // ночное затемнение
+  const n = skyColors().night; if (n > 0){ ctx.fillStyle = `rgba(5,8,25,${n*0.28})`; ctx.fillRect(0,0,W,H); }
+
+  if (state === 'play') drawHUD();
+  if (state === 'menu') centerText([
+    ['СТРИЖ',64,'#fff',170],
+    ['симулятор полёта',22,'#bcd',204],
+    ['Пробел / ↑ / клик — взмах крыльями',20,'#fff',300],
+    ['↓ / S — пикирование (быстрее и круче вниз)',18,'#dde',332],
+    ['Планируйте, ловите термики и насекомых, избегайте скал, деревьев, гроз и ястребов',16,'#cde',364],
+    ['Нажмите, чтобы начать',24,'#ffd966',430],
+  ]);
+  if (state === 'dead') centerText([
+    ['Полёт окончен',48,'#fff',200],
+    [`Счёт: ${score()}    Рекорд: ${best}`,26,'#ffd966',255],
+    [`Пролетел ${Math.floor(dist/50)} м, насекомых: ${bugs}`,18,'#cde',292],
+    [deadTimer > 0.7 ? 'Нажмите, чтобы взлететь снова' : '',22,'#fff',350],
+  ]);
+}
+
+// ---------- Цикл ----------
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.033, (now-last)/1000); last = now;
+  update(dt); render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
